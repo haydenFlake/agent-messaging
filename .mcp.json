@@ -4,7 +4,7 @@
       "type": "stdio",
       "command": "node",
       "args": [
-        "/Users/haydenflake/Documents/Github/agent-messaging/dist/index.js"
+        "./dist/index.js"
       ]
     }
   }

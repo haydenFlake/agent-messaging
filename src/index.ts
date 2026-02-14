@@ -20,7 +20,7 @@ const database = db.init(dbPath);
 
 // --- Constants ---
 const HEARTBEAT_TIMEOUT_SECONDS = 60;
-const MESSAGE_RETENTION_HOURS = 24;
+const MESSAGE_RETENTION_HOURS = 168; // 7 days
 const CLEANUP_PROBABILITY = 0.02;
 const MAX_MESSAGE_SIZE = 100_000; // 100KB
 const HEARTBEAT_THROTTLE_MS = 10_000; // Only write heartbeat every 10s
@@ -111,6 +111,9 @@ server.tool(
   {
     name: z
       .string()
+      .min(1)
+      .max(100)
+      .regex(/^[\w\-. ]+$/)
       .describe(
         'Human-readable agent name, e.g. "code-reviewer" or "test-runner"',
       ),
@@ -133,7 +136,7 @@ server.tool(
   },
   async ({ name, type, capabilities, metadata }) => {
     try {
-      const agent = db.registerAgent(database, {
+      const { agent, reactivated } = db.registerAgent(database, {
         name,
         type,
         capabilities,
@@ -145,9 +148,11 @@ server.tool(
         name: agent.name,
         type: agent.type,
         status: agent.status,
+        reactivated,
         subscriptions: ["broadcast"],
-        message:
-          "Agent registered successfully. Use this agent_id in all subsequent tool calls.",
+        message: reactivated
+          ? "Agent re-registered with existing identity. Cursors and subscriptions preserved."
+          : "Agent registered successfully. Use this agent_id in all subsequent tool calls.",
       });
     } catch (e) {
       return errorResult(`Failed to register agent: ${e}`);
@@ -780,6 +785,94 @@ server.tool(
       return textResult({ channels, count: channels.length });
     } catch (e) {
       return errorResult(`Failed to list channels: ${e}`);
+    }
+  },
+);
+
+// ==========================================
+// Tool 12: get_response_metrics
+// ==========================================
+server.tool(
+  "get_response_metrics",
+  "Get response time analytics. Shows how quickly agents respond to requests.",
+  {
+    agent_id: z.string().describe("Your agent ID from register_agent"),
+    target_agent: z
+      .string()
+      .optional()
+      .describe(
+        "Filter to a specific agent (ID or name). Omit for all agents.",
+      ),
+    since: z
+      .string()
+      .optional()
+      .describe(
+        'Relative time filter, e.g. "24h", "7d". Defaults to all time.',
+      ),
+  },
+  async ({ agent_id, target_agent, since }) => {
+    if (!validateAgent(agent_id)) {
+      return errorResult("Invalid or inactive agent_id");
+    }
+
+    withHeartbeat(agent_id);
+
+    try {
+      let sinceHours: number | undefined;
+      if (since) {
+        const match = since.match(/^(\d+)(h|d)$/);
+        if (match) {
+          sinceHours =
+            match[2] === "d"
+              ? parseInt(match[1]) * 24
+              : parseInt(match[1]);
+        }
+      }
+
+      // Resolve target_agent name to ID if needed
+      let resolvedTarget = target_agent;
+      if (target_agent) {
+        const agent = db.getAgentByName(database, target_agent);
+        if (agent) resolvedTarget = agent.id;
+      }
+
+      const metrics = db.getResponseMetrics(
+        database,
+        resolvedTarget,
+        sinceHours,
+      );
+      return textResult(metrics);
+    } catch (e) {
+      return errorResult(`Failed to get response metrics: ${e}`);
+    }
+  },
+);
+
+// ==========================================
+// Tool 13: get_message_stats
+// ==========================================
+server.tool(
+  "get_message_stats",
+  "Get message volume statistics: sent/received per agent, messages by type, total count.",
+  {
+    agent_id: z.string().describe("Your agent ID from register_agent"),
+    hours: z
+      .number()
+      .default(24)
+      .describe("Look back this many hours (default 24)"),
+  },
+  async ({ agent_id, hours }) => {
+    if (!validateAgent(agent_id)) {
+      return errorResult("Invalid or inactive agent_id");
+    }
+
+    withHeartbeat(agent_id);
+
+    try {
+      const stats = db.getMessageStats(database, hours);
+      return textResult(stats);
+    } catch (e) {
+      return errorResult(`Failed to get message stats: ${e}`);
     }
   },
 );
