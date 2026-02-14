@@ -22,11 +22,25 @@ const database = db.init(dbPath);
 const HEARTBEAT_TIMEOUT_SECONDS = 60;
 const MESSAGE_RETENTION_HOURS = 24;
 const CLEANUP_PROBABILITY = 0.02;
+const MAX_MESSAGE_SIZE = 100_000; // 100KB
+const HEARTBEAT_THROTTLE_MS = 10_000; // Only write heartbeat every 10s
+
+// --- Agent Identity Isolation ---
+// Only allow operations on agent IDs registered within THIS server process
+const localAgentIds = new Set<string>();
+
+// --- Heartbeat Throttling ---
+const lastHeartbeatTime = new Map<string, number>();
 
 // --- Helpers ---
 
 function withHeartbeat(agentId: string): void {
-  db.updateHeartbeat(database, agentId);
+  const now = Date.now();
+  const last = lastHeartbeatTime.get(agentId) ?? 0;
+  if (now - last >= HEARTBEAT_THROTTLE_MS) {
+    db.updateHeartbeat(database, agentId);
+    lastHeartbeatTime.set(agentId, now);
+  }
   if (Math.random() < CLEANUP_PROBABILITY) {
     db.reapStaleAgents(database, HEARTBEAT_TIMEOUT_SECONDS);
     db.cleanupExpiredMessages(database);
@@ -42,15 +56,45 @@ function textResult(data: unknown) {
 
 function errorResult(message: string) {
   return {
-    content: [{ type: "text" as const, text: JSON.stringify({ error: message }) }],
+    content: [
+      { type: "text" as const, text: JSON.stringify({ error: message }) },
+    ],
     isError: true,
   };
 }
 
 function validateAgent(agentId: string): boolean {
+  if (!localAgentIds.has(agentId)) {
+    return false;
+  }
   const agent = db.getAgentById(database, agentId);
   return agent !== null && agent.status === "active";
 }
+
+// --- Graceful Shutdown ---
+function shutdown() {
+  // Mark all locally-registered agents as inactive
+  for (const agentId of localAgentIds) {
+    try {
+      db.deregisterAgent(database, agentId);
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+  db.close(database);
+  process.exit(0);
+}
+
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+process.on("exit", () => {
+  // Last-resort DB close (no async allowed here)
+  try {
+    db.close(database);
+  } catch {
+    // Already closed or error — ignore
+  }
+});
 
 // --- MCP Server ---
 const server = new McpServer({
@@ -95,6 +139,7 @@ server.tool(
         capabilities,
         metadata,
       });
+      localAgentIds.add(agent.id);
       return textResult({
         agent_id: agent.id,
         name: agent.name,
@@ -125,6 +170,8 @@ server.tool(
     }
     try {
       db.deregisterAgent(database, agent_id);
+      localAgentIds.delete(agent_id);
+      lastHeartbeatTime.delete(agent_id);
       return textResult({
         agent_id,
         status: "terminated",
@@ -151,7 +198,8 @@ server.tool(
       .describe("Recipient agent name or ID for direct message"),
     content: z
       .string()
-      .describe("Message content (plain text or JSON string)"),
+      .max(MAX_MESSAGE_SIZE)
+      .describe("Message content (plain text or JSON string). Max 100KB."),
     content_type: z
       .enum(["text/plain", "application/json"])
       .default("text/plain")
@@ -413,28 +461,12 @@ server.tool(
     }
 
     while (true) {
+      // Throttled heartbeat — only writes to DB every HEARTBEAT_THROTTLE_MS
       withHeartbeat(agent_id);
 
-      let messages: Array<{
-        id: number;
-        sender_id: string;
-        sender_name: string;
-        channel_id: string | null;
-        channel_name: string | null;
-        recipient_id: string | null;
-        type: string;
-        correlation_id: string | null;
-        content: string;
-        content_type: string;
-        metadata: Record<string, unknown> | null;
-        created_at: string;
-        expires_at: string | null;
-      }> = [];
-      let hasMore = false;
-      let cursor = 0;
-
       if (channel && channelId) {
-        const result = db.getMessages(
+        // Single channel: use peekMessages (read-only) then commit only on return
+        const result = db.peekMessages(
           database,
           agent_id,
           channelId,
@@ -442,10 +474,28 @@ server.tool(
           resolvedTypeFilter,
           correlation_id,
         );
-        messages = result.messages;
-        hasMore = result.hasMore;
-        cursor = result.cursor;
+        if (result.messages.length > 0) {
+          // Now commit the cursor since we're returning these messages
+          const lastMsg = result.messages[result.messages.length - 1];
+          db.getMessages(
+            database,
+            agent_id,
+            channelId,
+            result.messages.length,
+            resolvedTypeFilter,
+            correlation_id,
+          );
+          return textResult({
+            messages: result.messages,
+            count: result.messages.length,
+            has_more: result.hasMore,
+            cursor: lastMsg.id,
+            waited_ms: Date.now() - startTime,
+            timed_out: false,
+          });
+        }
       } else {
+        // All channels: getMessagesAcrossSubscriptions already handles cursor safely
         const result = db.getMessagesAcrossSubscriptions(
           database,
           agent_id,
@@ -453,19 +503,15 @@ server.tool(
           resolvedTypeFilter,
           correlation_id,
         );
-        messages = result.messages;
-        hasMore = result.hasMore;
-      }
-
-      if (messages.length > 0) {
-        return textResult({
-          messages,
-          count: messages.length,
-          has_more: hasMore,
-          cursor,
-          waited_ms: Date.now() - startTime,
-          timed_out: false,
-        });
+        if (result.messages.length > 0) {
+          return textResult({
+            messages: result.messages,
+            count: result.messages.length,
+            has_more: result.hasMore,
+            waited_ms: Date.now() - startTime,
+            timed_out: false,
+          });
+        }
       }
 
       const elapsed = Date.now() - startTime;
@@ -474,7 +520,6 @@ server.tool(
           messages: [],
           count: 0,
           has_more: false,
-          cursor: 0,
           waited_ms: elapsed,
           timed_out: true,
         });
@@ -493,7 +538,10 @@ server.tool(
   "Send a message to ALL active agents via the broadcast channel. Use sparingly for important announcements.",
   {
     agent_id: z.string().describe("Your agent ID from register_agent"),
-    content: z.string().describe("Message content"),
+    content: z
+      .string()
+      .max(MAX_MESSAGE_SIZE)
+      .describe("Message content. Max 100KB."),
     type: z
       .enum(["message", "event"])
       .default("message")
@@ -510,7 +558,9 @@ server.tool(
     try {
       const broadcastChannel = db.getChannelByName(database, "broadcast");
       if (!broadcastChannel) {
-        return errorResult("Broadcast channel not found. This should not happen.");
+        return errorResult(
+          "Broadcast channel not found. This should not happen.",
+        );
       }
 
       const result = db.sendMessage(database, {

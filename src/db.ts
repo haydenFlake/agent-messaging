@@ -33,6 +33,15 @@ export function init(dbPath: string): Database.Database {
   return db;
 }
 
+export function close(db: Database.Database): void {
+  try {
+    db.pragma("wal_checkpoint(TRUNCATE)");
+  } catch {
+    // Best-effort checkpoint
+  }
+  db.close();
+}
+
 function createSchema(db: Database.Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS agents (
@@ -55,7 +64,7 @@ function createSchema(db: Database.Database): void {
       id          TEXT PRIMARY KEY,
       name        TEXT NOT NULL UNIQUE,
       description TEXT,
-      created_by  TEXT NOT NULL,
+      created_by  TEXT NOT NULL REFERENCES agents(id),
       created_at  TEXT NOT NULL,
       metadata    TEXT
     );
@@ -64,9 +73,9 @@ function createSchema(db: Database.Database): void {
 
     CREATE TABLE IF NOT EXISTS messages (
       id              INTEGER PRIMARY KEY AUTOINCREMENT,
-      sender_id       TEXT NOT NULL,
-      channel_id      TEXT,
-      recipient_id    TEXT,
+      sender_id       TEXT NOT NULL REFERENCES agents(id),
+      channel_id      TEXT REFERENCES channels(id) ON DELETE CASCADE,
+      recipient_id    TEXT REFERENCES agents(id),
       type            TEXT NOT NULL DEFAULT 'message',
       correlation_id  TEXT,
       content         TEXT NOT NULL,
@@ -84,10 +93,11 @@ function createSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_id, id);
     CREATE INDEX IF NOT EXISTS idx_messages_correlation ON messages(correlation_id);
     CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
+    CREATE INDEX IF NOT EXISTS idx_messages_expires_at ON messages(expires_at);
 
     CREATE TABLE IF NOT EXISTS subscriptions (
-      agent_id      TEXT NOT NULL,
-      channel_id    TEXT NOT NULL,
+      agent_id      TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      channel_id    TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
       subscribed_at TEXT NOT NULL,
       PRIMARY KEY (agent_id, channel_id)
     );
@@ -95,7 +105,7 @@ function createSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_subscriptions_channel ON subscriptions(channel_id);
 
     CREATE TABLE IF NOT EXISTS cursors (
-      agent_id      TEXT NOT NULL,
+      agent_id      TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
       channel_id    TEXT NOT NULL,
       last_read_id  INTEGER NOT NULL DEFAULT 0,
       updated_at    TEXT NOT NULL,
@@ -105,15 +115,30 @@ function createSchema(db: Database.Database): void {
 }
 
 function ensureBroadcastChannel(db: Database.Database): void {
+  // The broadcast channel's created_by references SYSTEM_AGENT_ID which doesn't
+  // exist in agents. We disable FK checks for this single bootstrap insert.
   const existing = db
     .prepare("SELECT id FROM channels WHERE name = ?")
     .get("broadcast");
   if (!existing) {
     const now = new Date().toISOString();
+    db.pragma("foreign_keys = OFF");
     db.prepare(
       `INSERT OR IGNORE INTO channels (id, name, description, created_by, created_at)
        VALUES (?, 'broadcast', 'All-agent broadcast channel', ?, ?)`,
     ).run("broadcast-channel", SYSTEM_AGENT_ID, now);
+    db.pragma("foreign_keys = ON");
+  }
+}
+
+// --- Safe JSON Parsing ---
+
+function safeJsonParse<T>(value: unknown, fallback: T): T {
+  if (value == null) return fallback;
+  try {
+    return JSON.parse(value as string) as T;
+  } catch {
+    return fallback;
   }
 }
 
@@ -188,9 +213,7 @@ export function deregisterAgent(
       agentId,
     );
     db.prepare("DELETE FROM subscriptions WHERE agent_id = ?").run(agentId);
-    db.prepare(
-      "DELETE FROM cursors WHERE agent_id = ?",
-    ).run(agentId);
+    db.prepare("DELETE FROM cursors WHERE agent_id = ?").run(agentId);
   })();
 }
 
@@ -218,17 +241,17 @@ export function listAgents(
     query += " AND status != 'terminated'";
   }
 
-  const rows = db.prepare(query).all(...params) as Agent[];
-
-  let agents = rows.map(parseAgent);
-
   if (capability) {
-    agents = agents.filter((a) => a.capabilities.includes(capability));
+    query +=
+      " AND EXISTS (SELECT 1 FROM json_each(capabilities) WHERE json_each.value = ?)";
+    params.push(capability);
   }
 
-  return agents.map((a) => ({
-    ...a,
-    is_self: a.id === callerAgentId,
+  const rows = db.prepare(query).all(...params) as Agent[];
+
+  return rows.map((row) => ({
+    ...parseAgent(row),
+    is_self: row.id === callerAgentId,
   }));
 }
 
@@ -236,9 +259,7 @@ export function reapStaleAgents(
   db: Database.Database,
   timeoutSeconds: number,
 ): number {
-  const cutoff = new Date(
-    Date.now() - timeoutSeconds * 1000,
-  ).toISOString();
+  const cutoff = new Date(Date.now() - timeoutSeconds * 1000).toISOString();
   const result = db
     .prepare(
       "UPDATE agents SET status = 'inactive' WHERE status = 'active' AND last_seen < ?",
@@ -303,7 +324,9 @@ export function createChannel(
 
     subscribe(db, agentId, id);
 
-    return db.prepare("SELECT * FROM channels WHERE id = ?").get(id) as Channel;
+    return db
+      .prepare("SELECT * FROM channels WHERE id = ?")
+      .get(id) as Channel;
   })();
 
   return { channel: parseChannel(channel), created: true };
@@ -329,10 +352,8 @@ export function listChannels(
         c.id, c.name, c.description,
         (SELECT COUNT(*) FROM subscriptions s WHERE s.channel_id = c.id) as subscriber_count,
         EXISTS(SELECT 1 FROM subscriptions s WHERE s.channel_id = c.id AND s.agent_id = ?) as is_subscribed,
-        COALESCE(
-          (SELECT MAX(m.id) FROM messages m WHERE m.channel_id = c.id) -
-          COALESCE((SELECT cur.last_read_id FROM cursors cur WHERE cur.agent_id = ? AND cur.channel_id = c.id), 0),
-          0
+        (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id AND m.id >
+          COALESCE((SELECT cur.last_read_id FROM cursors cur WHERE cur.agent_id = ? AND cur.channel_id = c.id), 0)
         ) as unread_count
       FROM channels c
       ORDER BY c.name`,
@@ -352,7 +373,7 @@ export function listChannels(
     description: r.description,
     subscriber_count: r.subscriber_count,
     is_subscribed: r.is_subscribed === 1,
-    unread_count: Math.max(0, r.unread_count),
+    unread_count: r.unread_count,
   }));
 }
 
@@ -443,7 +464,10 @@ export function sendMessage(
   };
 }
 
-export function getMessages(
+/**
+ * Read messages for a single channel or direct messages. Read-only — does NOT advance cursors.
+ */
+export function peekMessages(
   db: Database.Database,
   agentId: string,
   channelId: string | null,
@@ -490,14 +514,7 @@ export function getMessages(
   const rows = db.prepare(query).all(...params) as Message[];
   const hasMore = rows.length > limit;
   const messages = hasMore ? rows.slice(0, limit) : rows;
-
   const parsedMessages = messages.map(parseMessage);
-
-  // Advance cursor to the max id in returned messages
-  if (parsedMessages.length > 0) {
-    const newCursor = parsedMessages[parsedMessages.length - 1].id;
-    upsertCursor(db, agentId, channelId, newCursor);
-  }
 
   return {
     messages: parsedMessages,
@@ -509,6 +526,40 @@ export function getMessages(
   };
 }
 
+/**
+ * Read messages and advance the cursor. Used for single-channel reads where
+ * the caller consumes all returned messages.
+ */
+export function getMessages(
+  db: Database.Database,
+  agentId: string,
+  channelId: string | null,
+  limit: number,
+  typeFilter?: MessageType,
+  correlationId?: string,
+): { messages: Message[]; cursor: number; hasMore: boolean } {
+  const result = peekMessages(
+    db,
+    agentId,
+    channelId,
+    limit,
+    typeFilter,
+    correlationId,
+  );
+
+  // Advance cursor to the last returned message
+  if (result.messages.length > 0) {
+    const newCursor = result.messages[result.messages.length - 1].id;
+    upsertCursor(db, agentId, channelId, newCursor);
+  }
+
+  return result;
+}
+
+/**
+ * Read messages across all subscribed channels + direct messages in a single pass.
+ * Uses a UNION ALL query to avoid N+1. Only advances cursors for messages actually returned.
+ */
 export function getMessagesAcrossSubscriptions(
   db: Database.Database,
   agentId: string,
@@ -516,43 +567,93 @@ export function getMessagesAcrossSubscriptions(
   typeFilter?: MessageType,
   correlationId?: string,
 ): { messages: Message[]; hasMore: boolean } {
-  // Get all subscribed channels
+  // Get all subscribed channels with their cursors
   const subs = db
-    .prepare("SELECT channel_id FROM subscriptions WHERE agent_id = ?")
-    .all(agentId) as Array<{ channel_id: string }>;
+    .prepare(
+      `SELECT s.channel_id, COALESCE(cur.last_read_id, 0) as cursor_pos
+       FROM subscriptions s
+       LEFT JOIN cursors cur ON cur.agent_id = s.agent_id AND cur.channel_id = s.channel_id
+       WHERE s.agent_id = ?`,
+    )
+    .all(agentId) as Array<{ channel_id: string; cursor_pos: number }>;
 
-  const allMessages: Message[] = [];
+  // Get direct message cursor
+  const directCursor = getCursor(db, agentId, null);
 
-  // Check each subscribed channel
-  for (const sub of subs) {
-    const result = getMessages(
-      db,
-      agentId,
-      sub.channel_id,
-      limit,
-      typeFilter,
-      correlationId,
-    );
-    allMessages.push(...result.messages);
+  if (subs.length === 0) {
+    // No subscriptions, just check direct messages
+    return getMessages(db, agentId, null, limit, typeFilter, correlationId);
   }
 
-  // Also check direct messages
-  const directResult = getMessages(
-    db,
-    agentId,
-    null,
-    limit,
-    typeFilter,
-    correlationId,
-  );
-  allMessages.push(...directResult.messages);
+  // Build a single UNION ALL query across all channels + DMs
+  const unionParts: string[] = [];
+  const allParams: unknown[] = [];
 
-  // Sort by id and trim to limit
-  allMessages.sort((a, b) => a.id - b.id);
-  const hasMore = allMessages.length > limit;
-  const trimmed = hasMore ? allMessages.slice(0, limit) : allMessages;
+  for (const sub of subs) {
+    let part =
+      "SELECT m.id, m.sender_id, a.name as sender_name, m.channel_id, c.name as channel_name, m.recipient_id, m.type, m.correlation_id, m.content, m.content_type, m.metadata, m.created_at, m.expires_at FROM messages m LEFT JOIN agents a ON m.sender_id = a.id LEFT JOIN channels c ON m.channel_id = c.id WHERE m.channel_id = ? AND m.id > ?";
+    allParams.push(sub.channel_id, sub.cursor_pos);
 
-  return { messages: trimmed, hasMore };
+    if (typeFilter) {
+      part += " AND m.type = ?";
+      allParams.push(typeFilter);
+    }
+    if (correlationId) {
+      part += " AND m.correlation_id = ?";
+      allParams.push(correlationId);
+    }
+
+    unionParts.push(part);
+  }
+
+  // Direct messages part
+  let dmPart =
+    "SELECT m.id, m.sender_id, a.name as sender_name, m.channel_id, c.name as channel_name, m.recipient_id, m.type, m.correlation_id, m.content, m.content_type, m.metadata, m.created_at, m.expires_at FROM messages m LEFT JOIN agents a ON m.sender_id = a.id LEFT JOIN channels c ON m.channel_id = c.id WHERE m.recipient_id = ? AND m.id > ?";
+  allParams.push(agentId, directCursor);
+
+  if (typeFilter) {
+    dmPart += " AND m.type = ?";
+    allParams.push(typeFilter);
+  }
+  if (correlationId) {
+    dmPart += " AND m.correlation_id = ?";
+    allParams.push(correlationId);
+  }
+
+  unionParts.push(dmPart);
+
+  const fullQuery = `SELECT * FROM (${unionParts.join(" UNION ALL ")}) ORDER BY id ASC LIMIT ?`;
+  allParams.push(limit + 1);
+
+  const rows = db.prepare(fullQuery).all(...allParams) as Message[];
+  const hasMore = rows.length > limit;
+  const messages = hasMore ? rows.slice(0, limit) : rows;
+  const parsedMessages = messages.map(parseMessage);
+
+  // Now advance cursors ONLY for messages actually returned
+  if (parsedMessages.length > 0) {
+    const cursorUpdates = new Map<string, number>(); // channelKey -> maxMessageId
+
+    for (const msg of parsedMessages) {
+      if (msg.channel_id) {
+        const existing = cursorUpdates.get(msg.channel_id) ?? 0;
+        if (msg.id > existing) cursorUpdates.set(msg.channel_id, msg.id);
+      } else if (msg.recipient_id === agentId) {
+        const existing = cursorUpdates.get(DIRECT_MSG_CHANNEL_KEY) ?? 0;
+        if (msg.id > existing)
+          cursorUpdates.set(DIRECT_MSG_CHANNEL_KEY, msg.id);
+      }
+    }
+
+    db.transaction(() => {
+      for (const [key, maxId] of cursorUpdates) {
+        const channelId = key === DIRECT_MSG_CHANNEL_KEY ? null : key;
+        upsertCursor(db, agentId, channelId, maxId);
+      }
+    })();
+  }
+
+  return { messages: parsedMessages, hasMore };
 }
 
 // --- Cursor Operations ---
@@ -594,7 +695,9 @@ function upsertCursor(
 export function cleanupExpiredMessages(db: Database.Database): number {
   const now = new Date().toISOString();
   const result = db
-    .prepare("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at < ?")
+    .prepare(
+      "DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at < ?",
+    )
     .run(now);
   return result.changes;
 }
@@ -617,29 +720,30 @@ export function cleanupOldMessages(
 function parseAgent(row: Agent): Agent {
   return {
     ...row,
-    capabilities: row.capabilities
-      ? JSON.parse(row.capabilities as unknown as string)
-      : [],
-    metadata: row.metadata
-      ? JSON.parse(row.metadata as unknown as string)
-      : null,
+    capabilities: safeJsonParse<string[]>(row.capabilities, []),
+    metadata: safeJsonParse<Record<string, unknown> | null>(
+      row.metadata,
+      null,
+    ),
   };
 }
 
 function parseChannel(row: Channel): Channel {
   return {
     ...row,
-    metadata: row.metadata
-      ? JSON.parse(row.metadata as unknown as string)
-      : null,
+    metadata: safeJsonParse<Record<string, unknown> | null>(
+      row.metadata,
+      null,
+    ),
   };
 }
 
 function parseMessage(row: Message): Message {
   return {
     ...row,
-    metadata: row.metadata
-      ? JSON.parse(row.metadata as unknown as string)
-      : null,
+    metadata: safeJsonParse<Record<string, unknown> | null>(
+      row.metadata,
+      null,
+    ),
   };
 }
