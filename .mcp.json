@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "agent-messaging": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "/Users/haydenflake/Documents/Github/agent-messaging/dist/index.js"
+      ]
+    }
+  }
+}

@@ -1,0 +1,645 @@
+import Database from "better-sqlite3";
+import * as fs from "fs";
+import * as path from "path";
+import type {
+  Agent,
+  AgentInfo,
+  Channel,
+  ChannelInfo,
+  Message,
+  MessageType,
+} from "./types.js";
+
+const SYSTEM_AGENT_ID = "00000000-0000-0000-0000-000000000000";
+const DIRECT_MSG_CHANNEL_KEY = "__direct__";
+
+export function init(dbPath: string): Database.Database {
+  const dir = path.dirname(dbPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  const db = new Database(dbPath);
+
+  db.pragma("journal_mode = WAL");
+  db.pragma("busy_timeout = 5000");
+  db.pragma("synchronous = NORMAL");
+  db.pragma("foreign_keys = ON");
+  db.pragma("wal_autocheckpoint = 1000");
+
+  createSchema(db);
+  ensureBroadcastChannel(db);
+
+  return db;
+}
+
+function createSchema(db: Database.Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS agents (
+      id            TEXT PRIMARY KEY,
+      name          TEXT NOT NULL,
+      type          TEXT NOT NULL DEFAULT 'agent',
+      capabilities  TEXT,
+      status        TEXT NOT NULL DEFAULT 'active',
+      metadata      TEXT,
+      registered_at TEXT NOT NULL,
+      last_seen     TEXT NOT NULL,
+      pid           INTEGER
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_agents_status ON agents(status);
+    CREATE INDEX IF NOT EXISTS idx_agents_name ON agents(name);
+    CREATE INDEX IF NOT EXISTS idx_agents_last_seen ON agents(last_seen);
+
+    CREATE TABLE IF NOT EXISTS channels (
+      id          TEXT PRIMARY KEY,
+      name        TEXT NOT NULL UNIQUE,
+      description TEXT,
+      created_by  TEXT NOT NULL,
+      created_at  TEXT NOT NULL,
+      metadata    TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_channels_name ON channels(name);
+
+    CREATE TABLE IF NOT EXISTS messages (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      sender_id       TEXT NOT NULL,
+      channel_id      TEXT,
+      recipient_id    TEXT,
+      type            TEXT NOT NULL DEFAULT 'message',
+      correlation_id  TEXT,
+      content         TEXT NOT NULL,
+      content_type    TEXT NOT NULL DEFAULT 'text/plain',
+      metadata        TEXT,
+      created_at      TEXT NOT NULL,
+      expires_at      TEXT,
+      CHECK (
+        (channel_id IS NOT NULL AND recipient_id IS NULL) OR
+        (channel_id IS NULL AND recipient_id IS NOT NULL)
+      )
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel_id, id);
+    CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_id, id);
+    CREATE INDEX IF NOT EXISTS idx_messages_correlation ON messages(correlation_id);
+    CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
+
+    CREATE TABLE IF NOT EXISTS subscriptions (
+      agent_id      TEXT NOT NULL,
+      channel_id    TEXT NOT NULL,
+      subscribed_at TEXT NOT NULL,
+      PRIMARY KEY (agent_id, channel_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_subscriptions_channel ON subscriptions(channel_id);
+
+    CREATE TABLE IF NOT EXISTS cursors (
+      agent_id      TEXT NOT NULL,
+      channel_id    TEXT NOT NULL,
+      last_read_id  INTEGER NOT NULL DEFAULT 0,
+      updated_at    TEXT NOT NULL,
+      PRIMARY KEY (agent_id, channel_id)
+    );
+  `);
+}
+
+function ensureBroadcastChannel(db: Database.Database): void {
+  const existing = db
+    .prepare("SELECT id FROM channels WHERE name = ?")
+    .get("broadcast");
+  if (!existing) {
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT OR IGNORE INTO channels (id, name, description, created_by, created_at)
+       VALUES (?, 'broadcast', 'All-agent broadcast channel', ?, ?)`,
+    ).run("broadcast-channel", SYSTEM_AGENT_ID, now);
+  }
+}
+
+// --- Agent Operations ---
+
+export function registerAgent(
+  db: Database.Database,
+  params: {
+    name: string;
+    type?: string;
+    capabilities?: string[];
+    metadata?: Record<string, unknown>;
+  },
+): Agent {
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+
+  const agent = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO agents (id, name, type, capabilities, status, metadata, registered_at, last_seen, pid)
+       VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+    ).run(
+      id,
+      params.name,
+      params.type ?? "agent",
+      params.capabilities ? JSON.stringify(params.capabilities) : null,
+      params.metadata ? JSON.stringify(params.metadata) : null,
+      now,
+      now,
+      process.pid,
+    );
+
+    // Auto-subscribe to broadcast channel
+    const broadcastChannel = db
+      .prepare("SELECT id FROM channels WHERE name = 'broadcast'")
+      .get() as { id: string } | undefined;
+    if (broadcastChannel) {
+      db.prepare(
+        `INSERT OR IGNORE INTO subscriptions (agent_id, channel_id, subscribed_at)
+         VALUES (?, ?, ?)`,
+      ).run(id, broadcastChannel.id, now);
+
+      // Initialize cursor for broadcast to current max message id
+      const maxMsg = db
+        .prepare(
+          "SELECT COALESCE(MAX(id), 0) as max_id FROM messages WHERE channel_id = ?",
+        )
+        .get(broadcastChannel.id) as { max_id: number };
+      upsertCursor(db, id, broadcastChannel.id, maxMsg.max_id);
+    }
+
+    // Initialize direct message cursor
+    const maxDirect = db
+      .prepare(
+        "SELECT COALESCE(MAX(id), 0) as max_id FROM messages WHERE recipient_id = ?",
+      )
+      .get(id) as { max_id: number };
+    upsertCursor(db, id, null, maxDirect.max_id);
+
+    return db.prepare("SELECT * FROM agents WHERE id = ?").get(id) as Agent;
+  })();
+
+  return parseAgent(agent);
+}
+
+export function deregisterAgent(
+  db: Database.Database,
+  agentId: string,
+): void {
+  db.transaction(() => {
+    db.prepare("UPDATE agents SET status = 'terminated' WHERE id = ?").run(
+      agentId,
+    );
+    db.prepare("DELETE FROM subscriptions WHERE agent_id = ?").run(agentId);
+    db.prepare(
+      "DELETE FROM cursors WHERE agent_id = ?",
+    ).run(agentId);
+  })();
+}
+
+export function updateHeartbeat(
+  db: Database.Database,
+  agentId: string,
+): void {
+  const now = new Date().toISOString();
+  db.prepare("UPDATE agents SET last_seen = ? WHERE id = ?").run(now, agentId);
+}
+
+export function listAgents(
+  db: Database.Database,
+  callerAgentId: string,
+  statusFilter: string = "active",
+  capability?: string,
+): AgentInfo[] {
+  let query = "SELECT * FROM agents WHERE 1=1";
+  const params: unknown[] = [];
+
+  if (statusFilter !== "all") {
+    query += " AND status = ?";
+    params.push(statusFilter);
+  } else {
+    query += " AND status != 'terminated'";
+  }
+
+  const rows = db.prepare(query).all(...params) as Agent[];
+
+  let agents = rows.map(parseAgent);
+
+  if (capability) {
+    agents = agents.filter((a) => a.capabilities.includes(capability));
+  }
+
+  return agents.map((a) => ({
+    ...a,
+    is_self: a.id === callerAgentId,
+  }));
+}
+
+export function reapStaleAgents(
+  db: Database.Database,
+  timeoutSeconds: number,
+): number {
+  const cutoff = new Date(
+    Date.now() - timeoutSeconds * 1000,
+  ).toISOString();
+  const result = db
+    .prepare(
+      "UPDATE agents SET status = 'inactive' WHERE status = 'active' AND last_seen < ?",
+    )
+    .run(cutoff);
+  return result.changes;
+}
+
+export function getAgentById(
+  db: Database.Database,
+  agentId: string,
+): Agent | null {
+  const row = db.prepare("SELECT * FROM agents WHERE id = ?").get(agentId) as
+    | Agent
+    | undefined;
+  return row ? parseAgent(row) : null;
+}
+
+export function getAgentByName(
+  db: Database.Database,
+  name: string,
+): Agent | null {
+  const row = db
+    .prepare("SELECT * FROM agents WHERE name = ? AND status = 'active'")
+    .get(name) as Agent | undefined;
+  return row ? parseAgent(row) : null;
+}
+
+// --- Channel Operations ---
+
+export function createChannel(
+  db: Database.Database,
+  agentId: string,
+  params: {
+    name: string;
+    description?: string;
+    metadata?: Record<string, unknown>;
+  },
+): { channel: Channel; created: boolean } {
+  const existing = getChannelByName(db, params.name);
+  if (existing) {
+    // Idempotent: ensure the caller is subscribed
+    subscribe(db, agentId, existing.id);
+    return { channel: existing, created: false };
+  }
+
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+
+  const channel = db.transaction(() => {
+    db.prepare(
+      `INSERT INTO channels (id, name, description, created_by, created_at, metadata)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      params.name,
+      params.description ?? null,
+      agentId,
+      now,
+      params.metadata ? JSON.stringify(params.metadata) : null,
+    );
+
+    subscribe(db, agentId, id);
+
+    return db.prepare("SELECT * FROM channels WHERE id = ?").get(id) as Channel;
+  })();
+
+  return { channel: parseChannel(channel), created: true };
+}
+
+export function getChannelByName(
+  db: Database.Database,
+  name: string,
+): Channel | null {
+  const row = db
+    .prepare("SELECT * FROM channels WHERE name = ?")
+    .get(name) as Channel | undefined;
+  return row ? parseChannel(row) : null;
+}
+
+export function listChannels(
+  db: Database.Database,
+  agentId: string,
+): ChannelInfo[] {
+  const rows = db
+    .prepare(
+      `SELECT
+        c.id, c.name, c.description,
+        (SELECT COUNT(*) FROM subscriptions s WHERE s.channel_id = c.id) as subscriber_count,
+        EXISTS(SELECT 1 FROM subscriptions s WHERE s.channel_id = c.id AND s.agent_id = ?) as is_subscribed,
+        COALESCE(
+          (SELECT MAX(m.id) FROM messages m WHERE m.channel_id = c.id) -
+          COALESCE((SELECT cur.last_read_id FROM cursors cur WHERE cur.agent_id = ? AND cur.channel_id = c.id), 0),
+          0
+        ) as unread_count
+      FROM channels c
+      ORDER BY c.name`,
+    )
+    .all(agentId, agentId) as Array<{
+    id: string;
+    name: string;
+    description: string | null;
+    subscriber_count: number;
+    is_subscribed: number;
+    unread_count: number;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    description: r.description,
+    subscriber_count: r.subscriber_count,
+    is_subscribed: r.is_subscribed === 1,
+    unread_count: Math.max(0, r.unread_count),
+  }));
+}
+
+// --- Subscription Operations ---
+
+export function subscribe(
+  db: Database.Database,
+  agentId: string,
+  channelId: string,
+): void {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT OR IGNORE INTO subscriptions (agent_id, channel_id, subscribed_at)
+     VALUES (?, ?, ?)`,
+  ).run(agentId, channelId, now);
+
+  // Initialize cursor to current max message in this channel
+  const maxMsg = db
+    .prepare(
+      "SELECT COALESCE(MAX(id), 0) as max_id FROM messages WHERE channel_id = ?",
+    )
+    .get(channelId) as { max_id: number };
+  upsertCursor(db, agentId, channelId, maxMsg.max_id);
+}
+
+export function unsubscribe(
+  db: Database.Database,
+  agentId: string,
+  channelId: string,
+): void {
+  db.prepare(
+    "DELETE FROM subscriptions WHERE agent_id = ? AND channel_id = ?",
+  ).run(agentId, channelId);
+}
+
+// --- Message Operations ---
+
+export function sendMessage(
+  db: Database.Database,
+  params: {
+    senderId: string;
+    channelId?: string;
+    recipientId?: string;
+    content: string;
+    contentType?: string;
+    type?: MessageType;
+    correlationId?: string;
+    metadata?: Record<string, unknown>;
+    ttlSeconds?: number;
+  },
+): { messageId: number; subscriberCount: number } {
+  const now = new Date().toISOString();
+  const expiresAt = params.ttlSeconds
+    ? new Date(Date.now() + params.ttlSeconds * 1000).toISOString()
+    : null;
+
+  const result = db
+    .prepare(
+      `INSERT INTO messages (sender_id, channel_id, recipient_id, type, correlation_id, content, content_type, metadata, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      params.senderId,
+      params.channelId ?? null,
+      params.recipientId ?? null,
+      params.type ?? "message",
+      params.correlationId ?? null,
+      params.content,
+      params.contentType ?? "text/plain",
+      params.metadata ? JSON.stringify(params.metadata) : null,
+      now,
+      expiresAt,
+    );
+
+  let subscriberCount = 0;
+  if (params.channelId) {
+    const countRow = db
+      .prepare(
+        "SELECT COUNT(*) as count FROM subscriptions WHERE channel_id = ?",
+      )
+      .get(params.channelId) as { count: number };
+    subscriberCount = countRow.count;
+  }
+
+  return {
+    messageId: result.lastInsertRowid as number,
+    subscriberCount,
+  };
+}
+
+export function getMessages(
+  db: Database.Database,
+  agentId: string,
+  channelId: string | null,
+  limit: number,
+  typeFilter?: MessageType,
+  correlationId?: string,
+): { messages: Message[]; cursor: number; hasMore: boolean } {
+  const currentCursor = getCursor(db, agentId, channelId);
+
+  let query = `
+    SELECT
+      m.id, m.sender_id, a.name as sender_name,
+      m.channel_id, c.name as channel_name,
+      m.recipient_id, m.type, m.correlation_id,
+      m.content, m.content_type, m.metadata, m.created_at, m.expires_at
+    FROM messages m
+    LEFT JOIN agents a ON m.sender_id = a.id
+    LEFT JOIN channels c ON m.channel_id = c.id
+    WHERE m.id > ?`;
+  const params: unknown[] = [currentCursor];
+
+  if (channelId) {
+    query += " AND m.channel_id = ?";
+    params.push(channelId);
+  } else {
+    query += " AND m.recipient_id = ?";
+    params.push(agentId);
+  }
+
+  if (typeFilter) {
+    query += " AND m.type = ?";
+    params.push(typeFilter);
+  }
+
+  if (correlationId) {
+    query += " AND m.correlation_id = ?";
+    params.push(correlationId);
+  }
+
+  // Fetch limit+1 to detect has_more
+  query += " ORDER BY m.id ASC LIMIT ?";
+  params.push(limit + 1);
+
+  const rows = db.prepare(query).all(...params) as Message[];
+  const hasMore = rows.length > limit;
+  const messages = hasMore ? rows.slice(0, limit) : rows;
+
+  const parsedMessages = messages.map(parseMessage);
+
+  // Advance cursor to the max id in returned messages
+  if (parsedMessages.length > 0) {
+    const newCursor = parsedMessages[parsedMessages.length - 1].id;
+    upsertCursor(db, agentId, channelId, newCursor);
+  }
+
+  return {
+    messages: parsedMessages,
+    cursor:
+      parsedMessages.length > 0
+        ? parsedMessages[parsedMessages.length - 1].id
+        : currentCursor,
+    hasMore,
+  };
+}
+
+export function getMessagesAcrossSubscriptions(
+  db: Database.Database,
+  agentId: string,
+  limit: number,
+  typeFilter?: MessageType,
+  correlationId?: string,
+): { messages: Message[]; hasMore: boolean } {
+  // Get all subscribed channels
+  const subs = db
+    .prepare("SELECT channel_id FROM subscriptions WHERE agent_id = ?")
+    .all(agentId) as Array<{ channel_id: string }>;
+
+  const allMessages: Message[] = [];
+
+  // Check each subscribed channel
+  for (const sub of subs) {
+    const result = getMessages(
+      db,
+      agentId,
+      sub.channel_id,
+      limit,
+      typeFilter,
+      correlationId,
+    );
+    allMessages.push(...result.messages);
+  }
+
+  // Also check direct messages
+  const directResult = getMessages(
+    db,
+    agentId,
+    null,
+    limit,
+    typeFilter,
+    correlationId,
+  );
+  allMessages.push(...directResult.messages);
+
+  // Sort by id and trim to limit
+  allMessages.sort((a, b) => a.id - b.id);
+  const hasMore = allMessages.length > limit;
+  const trimmed = hasMore ? allMessages.slice(0, limit) : allMessages;
+
+  return { messages: trimmed, hasMore };
+}
+
+// --- Cursor Operations ---
+
+function getCursor(
+  db: Database.Database,
+  agentId: string,
+  channelId: string | null,
+): number {
+  const key = channelId ?? DIRECT_MSG_CHANNEL_KEY;
+  const row = db
+    .prepare(
+      "SELECT last_read_id FROM cursors WHERE agent_id = ? AND channel_id = ?",
+    )
+    .get(agentId, key) as { last_read_id: number } | undefined;
+  return row?.last_read_id ?? 0;
+}
+
+function upsertCursor(
+  db: Database.Database,
+  agentId: string,
+  channelId: string | null,
+  messageId: number,
+): void {
+  const key = channelId ?? DIRECT_MSG_CHANNEL_KEY;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO cursors (agent_id, channel_id, last_read_id, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT (agent_id, channel_id)
+     DO UPDATE SET
+       last_read_id = MAX(cursors.last_read_id, excluded.last_read_id),
+       updated_at = excluded.updated_at`,
+  ).run(agentId, key, messageId, now);
+}
+
+// --- Cleanup ---
+
+export function cleanupExpiredMessages(db: Database.Database): number {
+  const now = new Date().toISOString();
+  const result = db
+    .prepare("DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at < ?")
+    .run(now);
+  return result.changes;
+}
+
+export function cleanupOldMessages(
+  db: Database.Database,
+  retentionHours: number,
+): number {
+  const cutoff = new Date(
+    Date.now() - retentionHours * 3600 * 1000,
+  ).toISOString();
+  const result = db
+    .prepare("DELETE FROM messages WHERE created_at < ?")
+    .run(cutoff);
+  return result.changes;
+}
+
+// --- Parsing Helpers ---
+
+function parseAgent(row: Agent): Agent {
+  return {
+    ...row,
+    capabilities: row.capabilities
+      ? JSON.parse(row.capabilities as unknown as string)
+      : [],
+    metadata: row.metadata
+      ? JSON.parse(row.metadata as unknown as string)
+      : null,
+  };
+}
+
+function parseChannel(row: Channel): Channel {
+  return {
+    ...row,
+    metadata: row.metadata
+      ? JSON.parse(row.metadata as unknown as string)
+      : null,
+  };
+}
+
+function parseMessage(row: Message): Message {
+  return {
+    ...row,
+    metadata: row.metadata
+      ? JSON.parse(row.metadata as unknown as string)
+      : null,
+  };
+}
